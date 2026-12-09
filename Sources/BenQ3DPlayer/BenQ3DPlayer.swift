@@ -2,27 +2,87 @@
 import AppKit
 import MetalKit
 import QuartzCore
+import AVFoundation
+import CoreVideo
+
 
 
 final class StereoRenderer: NSObject, MTKViewDelegate {
 
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+
+    private let player: AVPlayer
+    private let videoOutput: AVPlayerItemVideoOutput
+
+    private var textureCache: CVMetalTextureCache?
+    private var currentVideoTexture: CVMetalTexture?
+
     private var frame: UInt64 = 0
 
-    // Orden de ojos confirmado en nuestra prueba.
-    private let invertEyes = true
+    // Orden observado en nuestro BenQ.
+    private var invertEyes = true
 
-    private let disparity: Float = 0.015
+    private var lastReport = CACurrentMediaTime()
+    private var renderedFrames = 0
+    private var decodedFrames = 0
 
     struct Uniforms {
         var eye: Float
-        var disparity: Float
     }
 
     init(device: MTLDevice) {
 
         queue = device.makeCommandQueue()!
+
+        // MARK: - Video
+
+        let url = FileManager.default
+            .homeDirectoryForCurrentUser
+            .appendingPathComponent(
+                "Documents/BenQ3DPlayer/Assets/stereo_demo_sbs.mp4"
+            )
+
+        guard FileManager.default.fileExists(
+            atPath: url.path
+        ) else {
+            fatalError("Video no encontrado: \(url.path)")
+        }
+
+        let item = AVPlayerItem(url: url)
+
+        videoOutput = AVPlayerItemVideoOutput(
+            pixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String:
+                    kCVPixelFormatType_32BGRA,
+
+                kCVPixelBufferMetalCompatibilityKey as String:
+                    true
+            ]
+        )
+
+        item.add(videoOutput)
+
+        player = AVPlayer(playerItem: item)
+        player.actionAtItemEnd = .pause
+
+        // MARK: - Metal
+
+        var cache: CVMetalTextureCache?
+
+        let status = CVMetalTextureCacheCreate(
+            kCFAllocatorDefault,
+            nil,
+            device,
+            nil,
+            &cache
+        )
+
+        guard status == kCVReturnSuccess else {
+            fatalError("Error creando Metal Texture Cache")
+        }
+
+        textureCache = cache
 
         let source = """
         #include <metal_stdlib>
@@ -30,7 +90,6 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
 
         struct Uniforms {
             float eye;
-            float disparity;
         };
 
         struct VertexOut {
@@ -48,73 +107,43 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
             };
 
             VertexOut out;
-            out.position = float4(
-                positions[id], 0.0, 1.0
+
+            float2 p = positions[id];
+
+            out.position = float4(p, 0.0, 1.0);
+
+            out.uv = float2(
+                (p.x + 1.0) * 0.5,
+                (1.0 - p.y) * 0.5
             );
-            out.uv = positions[id];
 
             return out;
         }
 
         fragment float4 fragmentMain(
             VertexOut in [[stage_in]],
+            texture2d<float> video [[texture(0)]],
             constant Uniforms &u [[buffer(0)]]
         ) {
-            float2 p = in.uv;
 
-            // Corregir proporciones para 16:9.
-            p.x *= 16.0 / 9.0;
-
-            float shift = u.eye * u.disparity;
-
-            float3 color = float3(
-                0.055, 0.065, 0.085
+            constexpr sampler videoSampler(
+                address::clamp_to_edge,
+                filter::linear
             );
 
-            // Referencia: plano de pantalla.
-            if (abs(p.x) < 0.002 ||
-                abs(p.y) < 0.002) {
-                color = float3(0.15);
-            }
+            float2 uv = in.uv;
 
-            // Azul: delante de la pantalla.
-            float2 blueCenter = float2(
-                -0.75 + shift, 0.0
-            );
+            // Seleccionar mitad izquierda o derecha.
+            float halfWidth = float(video.get_width()) * 0.5;
 
-            if (length(p - blueCenter) < 0.20) {
-                color = float3(
-                    0.15, 0.40, 0.75
-                );
-            }
+            float pixelX =
+                u.eye * halfWidth +
+                0.5 +
+                uv.x * (halfWidth - 1.0);
 
-            // Verde: plano de pantalla.
-            float2 green = abs(p);
+            uv.x = pixelX / float(video.get_width());
 
-            if (green.x < 0.18 &&
-                green.y < 0.18) {
-                color = float3(
-                    0.12, 0.55, 0.25
-                );
-            }
-
-            // Naranja: detrás de la pantalla.
-            float2 orangeCenter = float2(
-                0.75 - shift, 0.0
-            );
-
-            float2 orange = abs(
-                p - orangeCenter
-            );
-
-            if (orange.x < 0.18 &&
-                orange.y < 0.18) {
-                color = float3(
-                    0.75, 0.35, 0.10
-                );
-            }
-
-            return float4(color, 1.0);
+            return video.sample(videoSampler, uv);
         }
         """
 
@@ -139,7 +168,72 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         )
 
         super.init()
+
+        print("BenQ3DPlayer - SBS Playback Engine")
+        print("Archivo: \(url.path)")
+        print("Inversion de ojos: \(invertEyes)")
+
+        player.play()
     }
+
+    // MARK: - Video texture
+
+    private func updateVideoTexture() {
+
+        let hostTime = CACurrentMediaTime()
+
+        let itemTime = videoOutput.itemTime(
+            forHostTime: hostTime
+        )
+
+        guard videoOutput.hasNewPixelBuffer(
+            forItemTime: itemTime
+        ) else {
+            return
+        }
+
+        guard let pixelBuffer =
+            videoOutput.copyPixelBuffer(
+                forItemTime: itemTime,
+                itemTimeForDisplay: nil
+            )
+        else {
+            return
+        }
+
+        guard let cache = textureCache else {
+            return
+        }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+
+        var cvTexture: CVMetalTexture?
+
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault,
+            cache,
+            pixelBuffer,
+            nil,
+            .bgra8Unorm,
+            width,
+            height,
+            0,
+            &cvTexture
+        )
+
+        guard status == kCVReturnSuccess,
+              let cvTexture
+        else {
+            return
+        }
+
+        currentVideoTexture = cvTexture
+
+        decodedFrames += 1
+    }
+
+    // MARK: - MTKView
 
     func mtkView(
         _ view: MTKView,
@@ -148,14 +242,25 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
 
     func draw(in view: MTKView) {
 
-        guard let descriptor =
-                  view.currentRenderPassDescriptor,
+        // Actualizar el video solamente al comenzar
+        // una nueva pareja estereoscopica.
+        if frame % 2 == 0 || currentVideoTexture == nil {
+            updateVideoTexture()
+        }
+
+        guard let retainedTexture = currentVideoTexture,
+              let texture = CVMetalTextureGetTexture(
+                  retainedTexture
+              ),
+              let descriptor = view.currentRenderPassDescriptor,
               let drawable = view.currentDrawable,
               let buffer = queue.makeCommandBuffer(),
               let encoder = buffer.makeRenderCommandEncoder(
                   descriptor: descriptor
               )
-        else { return }
+        else {
+            return
+        }
 
         var leftEye = frame % 2 == 0
 
@@ -164,11 +269,15 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         }
 
         var uniforms = Uniforms(
-            eye: leftEye ? 1.0 : -1.0,
-            disparity: disparity
+            eye: leftEye ? 0.0 : 1.0
         )
 
         encoder.setRenderPipelineState(pipeline)
+
+        encoder.setFragmentTexture(
+            texture,
+            index: 0
+        )
 
         encoder.setFragmentBytes(
             &uniforms,
@@ -184,12 +293,52 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
 
         encoder.endEncoding()
 
+        // Mantener viva la textura mientras trabaja la GPU.
+        buffer.addCompletedHandler { [retainedTexture] _ in
+            withExtendedLifetime(retainedTexture) {}
+        }
+
         buffer.present(drawable)
         buffer.commit()
 
         frame += 1
+        renderedFrames += 1
+
+        reportPerformance()
+    }
+
+    // MARK: - Diagnostics
+
+    private func reportPerformance() {
+
+        let now = CACurrentMediaTime()
+        let elapsed = now - lastReport
+
+        guard elapsed >= 1.0 else {
+            return
+        }
+
+        let renderFPS =
+            Double(renderedFrames) / elapsed
+
+        let videoFPS =
+            Double(decodedFrames) / elapsed
+
+        print(
+            String(
+                format: "Metal: %.1f FPS | Video: %.1f FPS | Frame: %llu",
+                renderFPS,
+                videoFPS,
+                frame
+            )
+        )
+
+        renderedFrames = 0
+        decodedFrames = 0
+        lastReport = now
     }
 }
+
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
