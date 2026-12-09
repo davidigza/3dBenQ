@@ -40,7 +40,7 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         let url = FileManager.default
             .homeDirectoryForCurrentUser
             .appendingPathComponent(
-                "Documents/BenQ3DPlayer/Assets/stereo_demo_sbs.mp4"
+                "Documents/BenQ3DPlayer/Assets/despicable_me_3d_test.mp4"
             )
 
         guard FileManager.default.fileExists(
