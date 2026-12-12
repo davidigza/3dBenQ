@@ -12,7 +12,7 @@ FPS = 30
 DURATION = 60
 TOTAL_FRAMES = FPS * DURATION
 
-OUTPUT = Path("Assets/stereo_demo_sbs.mp4")
+OUTPUT = Path("Assets/despicable_me_3d_test.mp4")
 OUTPUT.parent.mkdir(parents=True, exist_ok=True)
 
 command = [
